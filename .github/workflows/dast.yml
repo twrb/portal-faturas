@@ -1,0 +1,245 @@
+name: Segurança
+
+on:
+  workflow_dispatch:
+    inputs:
+      target_mode:
+        description: "Alvo do DAST: cloudfront (ambiente real) ou local (mock)"
+        required: false
+        default: cloudfront
+        type: choice
+        options:
+          - cloudfront
+          - local
+
+permissions:
+  contents: read
+  id-token: write
+
+concurrency:
+  group: dast-scan
+  cancel-in-progress: true
+
+jobs:
+  dast-frontend:
+    name: DAST Frontend (OWASP ZAP Baseline)
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Verificar disponibilidade de credenciais AWS para alvo CloudFront
+        id: check_aws
+        env:
+          AWS_ROLE_ARN: ${{ secrets.AWS_ROLE_ARN || vars.AWS_ROLE_ARN }}
+          TF_STATE_BUCKET: ${{ vars.TF_STATE_BUCKET }}
+          AWS_REGION: ${{ vars.AWS_REGION }}
+        run: |
+          if [ "${{ inputs.target_mode || 'cloudfront' }}" = "cloudfront" ] && \
+             [ -n "$AWS_ROLE_ARN" ] && \
+             [ -n "$TF_STATE_BUCKET" ] && [ -n "$AWS_REGION" ]; then
+            echo "use_cloudfront=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "use_cloudfront=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Autenticar na AWS via OIDC
+        if: steps.check_aws.outputs.use_cloudfront == 'true'
+        uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN || vars.AWS_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+
+      - name: Configurar Terraform
+        if: steps.check_aws.outputs.use_cloudfront == 'true'
+        uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e # v4.0.1
+        with:
+          terraform_version: "1.10.5"
+          terraform_wrapper: false
+
+      - name: Obter URL do CloudFront e segredo X-Dast-Bypass do tfstate
+        if: steps.check_aws.outputs.use_cloudfront == 'true'
+        working-directory: infra
+        run: |
+          terraform init -input=false \
+            -backend-config="bucket=${{ vars.TF_STATE_BUCKET }}" \
+            -backend-config="key=portal-faturas/terraform.tfstate" \
+            -backend-config="region=${{ vars.AWS_REGION }}" \
+            -backend-config="encrypt=true"
+          CF_DOMAIN=$(terraform output -raw cloudfront_domain_name)
+          DAST_BYPASS=$(terraform output -raw dast_bypass_header_value)
+          echo "::add-mask::${DAST_BYPASS}"
+          echo "CLOUDFRONT_DOMAIN=${CF_DOMAIN}" >> "$GITHUB_ENV"
+          echo "DAST_BYPASS=${DAST_BYPASS}" >> "$GITHUB_ENV"
+
+      - name: Gerar config.js de teste para o scan local
+        if: steps.check_aws.outputs.use_cloudfront != 'true'
+        run: |
+          cat > src/frontend/config.js <<EOF
+          window.APP_CONFIG = {
+            region: "us-east-1",
+            userPoolId: "us-east-1_DastTest",
+            userPoolClientId: "dasttestclientid123",
+          };
+          EOF
+
+      - name: Subir servidor HTTP local para o Frontend
+        if: steps.check_aws.outputs.use_cloudfront != 'true'
+        run: |
+          python3 -m http.server 8080 --directory src/frontend &
+          echo $! > /tmp/frontend_pid
+          sleep 2
+          curl -sf http://127.0.0.1:8080/index.html >/dev/null
+
+      - name: Executar OWASP ZAP Baseline (Frontend SPA)
+        run: |
+          mkdir -p reports
+          chmod 777 reports
+          if [ "${{ steps.check_aws.outputs.use_cloudfront }}" = "true" ]; then
+            TARGET_URL="https://${CLOUDFRONT_DOMAIN}/index.html"
+            docker run --rm \
+              -e ZAP_AUTH_HEADER=X-Dast-Bypass \
+              -e ZAP_AUTH_HEADER_VALUE="${DAST_BYPASS}" \
+              -v "${PWD}/reports:/zap/wrk/:rw" \
+              ghcr.io/zaproxy/zaproxy:stable \
+              zap-baseline.py \
+              -t "${TARGET_URL}" \
+              -j \
+              -I \
+              -r zap-frontend-report.html
+          else
+            docker run --rm --network host \
+              -v "${PWD}/reports:/zap/wrk/:rw" \
+              ghcr.io/zaproxy/zaproxy:stable \
+              zap-baseline.py \
+              -t http://127.0.0.1:8080/index.html \
+              -j \
+              -I \
+              -r zap-frontend-report.html
+          fi
+
+      - name: Encerrar servidor local
+        if: always() && steps.check_aws.outputs.use_cloudfront != 'true'
+        run: |
+          if [ -f /tmp/frontend_pid ]; then
+            kill "$(cat /tmp/frontend_pid)" 2>/dev/null || true
+          fi
+
+      - name: Publicar relatório DAST Frontend
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: zap-frontend-report
+          path: reports/zap-frontend-report.html
+          retention-days: 14
+
+  dast-backend-api:
+    name: DAST Backend API (OWASP ZAP OpenAPI)
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Verificar disponibilidade de credenciais AWS para alvo CloudFront
+        id: check_aws
+        env:
+          AWS_ROLE_ARN: ${{ secrets.AWS_ROLE_ARN || vars.AWS_ROLE_ARN }}
+          TF_STATE_BUCKET: ${{ vars.TF_STATE_BUCKET }}
+          AWS_REGION: ${{ vars.AWS_REGION }}
+        run: |
+          if [ "${{ inputs.target_mode || 'cloudfront' }}" = "cloudfront" ] && \
+             [ -n "$AWS_ROLE_ARN" ] && \
+             [ -n "$TF_STATE_BUCKET" ] && [ -n "$AWS_REGION" ]; then
+            echo "use_cloudfront=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "use_cloudfront=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Autenticar na AWS via OIDC
+        if: steps.check_aws.outputs.use_cloudfront == 'true'
+        uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN || vars.AWS_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+
+      - name: Configurar Terraform
+        if: steps.check_aws.outputs.use_cloudfront == 'true'
+        uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e # v4.0.1
+        with:
+          terraform_version: "1.10.5"
+          terraform_wrapper: false
+
+      - name: Obter URL do CloudFront e segredo X-Dast-Bypass do tfstate
+        if: steps.check_aws.outputs.use_cloudfront == 'true'
+        working-directory: infra
+        run: |
+          terraform init -input=false \
+            -backend-config="bucket=${{ vars.TF_STATE_BUCKET }}" \
+            -backend-config="key=portal-faturas/terraform.tfstate" \
+            -backend-config="region=${{ vars.AWS_REGION }}" \
+            -backend-config="encrypt=true"
+          CF_DOMAIN=$(terraform output -raw cloudfront_domain_name)
+          DAST_BYPASS=$(terraform output -raw dast_bypass_header_value)
+          echo "::add-mask::${DAST_BYPASS}"
+          echo "CLOUDFRONT_DOMAIN=${CF_DOMAIN}" >> "$GITHUB_ENV"
+          echo "DAST_BYPASS=${DAST_BYPASS}" >> "$GITHUB_ENV"
+
+      - name: Preparar contrato OpenAPI para o alvo
+        run: |
+          if [ "${{ steps.check_aws.outputs.use_cloudfront }}" = "true" ]; then
+            python3 .github/scripts/dast_api_helper.py prepare \
+              --server-url "https://${CLOUDFRONT_DOMAIN}" \
+              --cors-origin "https://${CLOUDFRONT_DOMAIN}"
+          else
+            python3 .github/scripts/dast_api_helper.py prepare
+          fi
+
+      - name: Subir servidor mock da API (/api/faturas)
+        if: steps.check_aws.outputs.use_cloudfront != 'true'
+        run: |
+          python3 .github/scripts/dast_api_helper.py serve &
+          echo $! > /tmp/api_pid
+          sleep 2
+          curl -sf http://127.0.0.1:8081/api/faturas >/dev/null
+
+      - name: Executar OWASP ZAP API Scan (OpenAPI)
+        run: |
+          chmod 777 reports
+          if [ "${{ steps.check_aws.outputs.use_cloudfront }}" = "true" ]; then
+            docker run --rm \
+              -e ZAP_AUTH_HEADER=X-Dast-Bypass \
+              -e ZAP_AUTH_HEADER_VALUE="${DAST_BYPASS}" \
+              -v "${PWD}/reports:/zap/wrk/:rw" \
+              ghcr.io/zaproxy/zaproxy:stable \
+              zap-api-scan.py \
+              -t openapi-dast.yaml \
+              -f openapi \
+              -I \
+              -r zap-api-report.html
+          else
+            docker run --rm --network host \
+              -v "${PWD}/reports:/zap/wrk/:rw" \
+              ghcr.io/zaproxy/zaproxy:stable \
+              zap-api-scan.py \
+              -t openapi-dast.yaml \
+              -f openapi \
+              -I \
+              -r zap-api-report.html
+          fi
+
+      - name: Encerrar servidor mock da API
+        if: always() && steps.check_aws.outputs.use_cloudfront != 'true'
+        run: |
+          if [ -f /tmp/api_pid ]; then
+            kill "$(cat /tmp/api_pid)" 2>/dev/null || true
+          fi
+
+      - name: Publicar relatório DAST Backend API
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: zap-api-report
+          path: reports/zap-api-report.html
+          retention-days: 14

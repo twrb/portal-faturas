@@ -1,0 +1,202 @@
+name: Aplicação
+
+on:
+  pull_request:
+    branches:
+      - main
+    paths:
+      - "src/**"
+      - "tests/**"
+      - "package.json"
+      - "requirements*.txt"
+      - "sonar-project.properties"
+      - ".github/workflows/app.yml"
+  push:
+    branches:
+      - main
+    paths:
+      - "src/**"
+      - "tests/**"
+      - "package.json"
+      - "requirements*.txt"
+      - "sonar-project.properties"
+      - ".github/workflows/app.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  id-token: write
+
+concurrency:
+  group: app-prod
+  cancel-in-progress: false
+
+jobs:
+  ci:
+    name: Testes, SAST, SCA, Secrets & SonarCloud
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout (histórico completo para Sonar)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+
+      - name: Configurar Python 3.12
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Instalar dependências de teste e segurança
+        run: python -m pip install --upgrade pip && python -m pip install -r requirements-dev.txt
+
+      - name: Executar testes unitários + cobertura (Lambdas)
+        run: |
+          coverage run -p --source=src/fatura-generator -m unittest discover -s src/fatura-generator -t src/fatura-generator -v
+          coverage run -p --source=src/fatura-reader -m unittest discover -s src/fatura-reader -t src/fatura-reader -v
+          coverage combine
+          coverage xml -o coverage.xml
+          coverage report -m
+
+      - name: Executar Bandit SAST (Python)
+        run: bandit -r src/fatura-generator src/fatura-reader -x "src/**/test_*.py" -ll
+
+      - name: Scan de Secrets no histórico Git (Gitleaks)
+        run: |
+          curl -sfL https://github.com/gitleaks/gitleaks/releases/download/v8.24.2/gitleaks_8.24.2_linux_x64.tar.gz | tar -xz -C /usr/local/bin gitleaks
+          gitleaks detect --source=. --redact
+
+      - name: Instalar Trivy
+        run: curl -sfL https://raw.githubusercontent.com/aquasecurity/trivy/main/contrib/install.sh | sh -s -- -b /usr/local/bin
+
+      - name: Scan SCA - Relatório HIGH/CRITICAL (Trivy)
+        run: trivy fs --scanners vuln --severity HIGH,CRITICAL --exit-code 0 --format table .
+
+      - name: Scan SCA - Bloqueio CRITICAL (Trivy)
+        run: trivy fs --scanners vuln --severity CRITICAL --exit-code 1 --format table .
+
+      - name: Configurar Node.js 24
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "24"
+
+      - name: Instalar dependências de teste (Frontend)
+        run: npm install --no-audit --no-fund
+
+      - name: Executar testes unitários + cobertura (Frontend)
+        run: npm run test:coverage
+
+      - name: Verificar SONAR_TOKEN
+        id: check_sonar
+        env:
+          SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
+        run: |
+          if [ -n "$SONAR_TOKEN" ]; then
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::Secret 'SONAR_TOKEN' não configurado. Pulei o SonarCloud."
+          fi
+
+      - name: Executar SonarCloud Scan
+        if: steps.check_sonar.outputs.enabled == 'true'
+        uses: SonarSource/sonarqube-scan-action@df8fcbf68e4d0aa897a60b23717c13dec6bfe079 # v9.0.0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
+
+  deploy-frontend:
+    name: Deploy Frontend (S3 & CloudFront)
+    needs: [ci]
+    if: ${{ github.event_name == 'push' || github.event_name == 'workflow_dispatch' }}
+    runs-on: ubuntu-latest
+    environment: production
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Validar variáveis e secrets obrigatórios (Fail-Fast)
+        shell: bash
+        env:
+          AWS_ROLE_ARN: ${{ secrets.AWS_ROLE_ARN || vars.AWS_ROLE_ARN }}
+          TF_STATE_BUCKET: ${{ vars.TF_STATE_BUCKET }}
+          AWS_REGION: ${{ vars.AWS_REGION }}
+        run: |
+          missing=0
+          for var_name in AWS_ROLE_ARN TF_STATE_BUCKET AWS_REGION; do
+            if [ -z "${!var_name}" ]; then
+              echo "::error::Configuração obrigatória '${var_name}' ausente em Settings > Secrets and variables > Actions."
+              missing=1
+            fi
+          done
+          if [ "$missing" -ne 0 ]; then
+            exit 1
+          fi
+
+      - name: Autenticar na AWS via OIDC
+        uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN || vars.AWS_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+
+      - name: Configurar Terraform
+        uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e # v4.0.1
+        with:
+          terraform_version: "1.10.5"
+          terraform_wrapper: false
+
+      - name: Obter outputs do tfstate (Bucket S3 e CloudFront)
+        working-directory: infra
+        run: |
+          terraform init -input=false \
+            -backend-config="bucket=${{ vars.TF_STATE_BUCKET }}" \
+            -backend-config="key=portal-faturas/terraform.tfstate" \
+            -backend-config="region=${{ vars.AWS_REGION }}" \
+            -backend-config="encrypt=true"
+          BUCKET_NAME=$(terraform output -raw site_bucket_name)
+          if [ -z "$BUCKET_NAME" ]; then
+            echo "::error::Output 'site_bucket_name' ausente ou vazio no tfstate."
+            exit 1
+          fi
+          DIST_ID=$(terraform output -raw cloudfront_distribution_id)
+          if [ -z "$DIST_ID" ]; then
+            echo "::error::Output 'cloudfront_distribution_id' ausente ou vazio no tfstate."
+            exit 1
+          fi
+          COGNITO_POOL_ID=$(terraform output -raw cognito_user_pool_id)
+          if [ -z "$COGNITO_POOL_ID" ]; then
+            echo "::error::Output 'cognito_user_pool_id' ausente ou vazio no tfstate."
+            exit 1
+          fi
+          COGNITO_CLIENT_ID=$(terraform output -raw cognito_user_pool_client_id)
+          if [ -z "$COGNITO_CLIENT_ID" ]; then
+            echo "::error::Output 'cognito_user_pool_client_id' ausente ou vazio no tfstate."
+            exit 1
+          fi
+          echo "FRONTEND_BUCKET_NAME=${BUCKET_NAME}" >> "$GITHUB_ENV"
+          echo "CLOUDFRONT_DISTRIBUTION_ID=${DIST_ID}" >> "$GITHUB_ENV"
+          echo "COGNITO_USER_POOL_ID=${COGNITO_POOL_ID}" >> "$GITHUB_ENV"
+          echo "COGNITO_USER_POOL_CLIENT_ID=${COGNITO_CLIENT_ID}" >> "$GITHUB_ENV"
+
+      - name: Gerar config.js do frontend com outputs do Cognito
+        run: |
+          cat > src/frontend/config.js <<EOF
+          window.APP_CONFIG = {
+            region: "${{ vars.AWS_REGION }}",
+            userPoolId: "${COGNITO_USER_POOL_ID}",
+            userPoolClientId: "${COGNITO_USER_POOL_CLIENT_ID}",
+            rumApplicationId: "${{ secrets.DD_RUM_APPLICATION_ID || vars.DD_RUM_APPLICATION_ID }}",
+            rumClientToken: "${{ secrets.DD_RUM_CLIENT_TOKEN || vars.DD_RUM_CLIENT_TOKEN }}",
+            rumSite: "${{ secrets.DD_SITE || vars.DD_SITE || 'datadoghq.com' }}",
+          };
+          EOF
+
+      - name: Sincronizar Site Estático para o S3
+        run: aws s3 sync src/frontend "s3://${FRONTEND_BUCKET_NAME}" --delete
+
+      - name: Invalidar cache do CloudFront
+        run: |
+          aws cloudfront create-invalidation \
+            --distribution-id "${CLOUDFRONT_DISTRIBUTION_ID}" \
+            --paths "/*"

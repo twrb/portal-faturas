@@ -1,0 +1,11 @@
+{
+  "name": "portal-faturas-tests",
+  "private": true,
+  "scripts": {
+    "test": "node --test tests/frontend/*.test.js",
+    "test:coverage": "mkdir -p coverage && node --test --experimental-test-coverage --test-coverage-include=\"src/frontend/app.js\" --test-reporter=spec --test-reporter-destination=stdout --test-reporter=lcov --test-reporter-destination=coverage/lcov.info tests/frontend/*.test.js"
+  },
+  "devDependencies": {
+    "jsdom": "^27.0.0"
+  }
+}

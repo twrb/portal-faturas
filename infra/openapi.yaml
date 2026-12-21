@@ -1,0 +1,163 @@
+openapi: "3.0.1"
+info:
+  title: "${project_name}-${environment}-api-gateway"
+  description: "API Gateway - API de solicitação de emissão e consulta de faturas"
+  version: "1.0.0"
+
+x-amazon-apigateway-request-validators:
+  body-only:
+    validateRequestBody: true
+    validateRequestParameters: false
+
+paths:
+  /api/faturas:
+    post:
+      summary: "Solicita a emissão assíncrona de uma fatura"
+      security:
+        - CognitoAuthorizer:
+            - aws.cognito.signin.user.admin
+      x-amazon-apigateway-request-validator: body-only
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/FaturaRequest"
+      responses:
+        "202":
+          description: "Solicitação de emissão enfileirada com sucesso."
+          headers:
+            Access-Control-Allow-Origin:
+              schema:
+                type: string
+      x-amazon-apigateway-integration:
+        type: aws
+        httpMethod: POST
+        uri: "${sqs_uri}"
+        credentials: "${apigw_sqs_role_arn}"
+        passthroughBehavior: when_no_match
+        requestParameters:
+          integration.request.header.Content-Type: "'application/x-www-form-urlencoded'"
+        requestTemplates:
+          application/json: "Action=SendMessage&MessageBody=$util.urlEncode($input.body)&MessageAttribute.1.Name=cognito_sub&MessageAttribute.1.Value.StringValue=$util.urlEncode($context.authorizer.claims.sub)&MessageAttribute.1.Value.DataType=String"
+        responses:
+          default:
+            statusCode: "202"
+            responseParameters:
+              method.response.header.Access-Control-Allow-Origin: "'${cors_allowed_origin}'"
+            responseTemplates:
+              application/json: |
+                {"message":"Solicitação de emissão enfileirada com sucesso."}
+
+    get:
+      summary: "Lista as faturas emitidas do cliente autenticado"
+      security:
+        - CognitoAuthorizer:
+            - aws.cognito.signin.user.admin
+      responses:
+        "200":
+          description: "Lista de faturas do cliente."
+      x-amazon-apigateway-integration:
+        type: aws_proxy
+        httpMethod: POST
+        uri: "${lambda_invoke_arn}"
+        passthroughBehavior: when_no_match
+
+    options:
+      summary: "CORS preflight para /api/faturas"
+      responses:
+        "200":
+          description: "CORS preflight"
+          headers:
+            Access-Control-Allow-Headers:
+              schema:
+                type: string
+            Access-Control-Allow-Methods:
+              schema:
+                type: string
+            Access-Control-Allow-Origin:
+              schema:
+                type: string
+      x-amazon-apigateway-integration:
+        type: mock
+        requestTemplates:
+          application/json: |
+            {"statusCode": 200}
+        responses:
+          default:
+            statusCode: "200"
+            responseParameters:
+              method.response.header.Access-Control-Allow-Headers: "'Content-Type,Authorization'"
+              method.response.header.Access-Control-Allow-Methods: "'OPTIONS,GET,POST'"
+              method.response.header.Access-Control-Allow-Origin: "'${cors_allowed_origin}'"
+
+components:
+  securitySchemes:
+    CognitoAuthorizer:
+      type: apiKey
+      name: Authorization
+      in: header
+      x-amazon-apigateway-authtype: cognito_user_pools
+      x-amazon-apigateway-authorizer:
+        type: cognito_user_pools
+        providerARNs:
+          - "${cognito_user_pool_arn}"
+
+  schemas:
+    FaturaRequest:
+      type: object
+      required:
+        - fatura_id
+        - cliente_id
+        - titular
+        - cartao_final
+        - referencia
+        - vencimento
+        - itens
+      properties:
+        fatura_id:
+          type: string
+          minLength: 1
+          maxLength: 128
+        cliente_id:
+          type: string
+          minLength: 1
+          maxLength: 128
+        titular:
+          type: string
+          minLength: 1
+          maxLength: 120
+        cartao_final:
+          type: string
+          minLength: 4
+          maxLength: 19
+        referencia:
+          type: string
+          minLength: 1
+          maxLength: 20
+        vencimento:
+          type: string
+          minLength: 1
+          maxLength: 20
+        itens:
+          type: array
+          minItems: 1
+          maxItems: 100
+          items:
+            type: object
+            required:
+              - data
+              - descricao
+              - valor
+            properties:
+              data:
+                type: string
+                minLength: 1
+                maxLength: 20
+              descricao:
+                type: string
+                minLength: 1
+                maxLength: 200
+              valor:
+                type: number
+                minimum: 0.01

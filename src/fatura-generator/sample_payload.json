@@ -1,0 +1,35 @@
+{
+  "fatura_id": "fat-202612-0001",
+  "cliente_id": "cli-98451",
+  "titular": "MARIA CLARA OLIVEIRA",
+  "cartao_final": "4829",
+  "referencia": "12/2026",
+  "vencimento": "2026-12-20",
+  "itens": [
+    {
+      "data": "2026-12-01",
+      "descricao": "SUPERMERCADO CENTRAL SAO PAULO",
+      "valor": 428.75
+    },
+    {
+      "data": "2026-12-03",
+      "descricao": "ASSINATURA STREAMING PLUS",
+      "valor": 49.90
+    },
+    {
+      "data": "2026-12-05",
+      "descricao": "POSTO COMBUSTIVEL AV BRASIL",
+      "valor": 215.00
+    },
+    {
+      "data": "2026-12-08",
+      "descricao": "FARMACIA VIDA SAUDAVEL",
+      "valor": 134.40
+    },
+    {
+      "data": "2026-12-10",
+      "descricao": "RESTAURANTE SABOR MINEIRO",
+      "valor": 189.50
+    }
+  ]
+}
